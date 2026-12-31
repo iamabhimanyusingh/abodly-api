@@ -1,0 +1,86 @@
+from rest_framework import serializers
+
+from .models import Invoice, Payment
+
+
+class InvoiceSerializer(serializers.ModelSerializer):
+    tenant_name = serializers.CharField(source="tenant.full_name", read_only=True)
+    unit_number = serializers.CharField(source="lease.unit.unit_number", read_only=True)
+
+    class Meta:
+        model = Invoice
+        fields = [
+            "id",
+            "organization",
+            "lease",
+            "unit_number",
+            "tenant",
+            "tenant_name",
+            "invoice_number",
+            "billing_period_start",
+            "billing_period_end",
+            "due_date",
+            "amount_due",
+            "amount_paid",
+            "status",
+            "razorpay_order_id",
+            "notes",
+            "paid_at",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "organization",
+            "tenant_name",
+            "unit_number",
+            "created_at",
+            "updated_at",
+        ]
+
+    def validate_lease(self, value):
+        request = self.context.get("request")
+        if request and hasattr(request, "organization_id"):
+            if value.organization_id != request.organization_id:
+                raise serializers.ValidationError(
+                    "The selected lease does not belong to your active organization."
+                )
+        return value
+
+    def validate_tenant(self, value):
+        request = self.context.get("request")
+        if request and hasattr(request, "organization_id"):
+            if value.organization_id != request.organization_id:
+                raise serializers.ValidationError(
+                    "The selected tenant does not belong to your active organization."
+                )
+        return value
+
+
+class PaymentSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Payment
+        fields = [
+            "id",
+            "organization",
+            "invoice",
+            "amount",
+            "method",
+            "status",
+            "razorpay_order_id",
+            "razorpay_payment_id",
+            "failure_reason",
+            "paid_at",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "organization", "created_at", "updated_at"]
+
+    def validate_invoice(self, value):
+        request = self.context.get("request")
+        if request and hasattr(request, "organization_id"):
+            if value.organization_id != request.organization_id:
+                raise serializers.ValidationError(
+                    "The selected invoice does not belong to your active organization."
+                )
+        return value
