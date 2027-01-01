@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from .models import Invoice, Payment
+from .models import Invoice, Payment, RentCredit
 
 
 class InvoiceSerializer(serializers.ModelSerializer):
@@ -82,5 +82,61 @@ class PaymentSerializer(serializers.ModelSerializer):
             if value.organization_id != request.organization_id:
                 raise serializers.ValidationError(
                     "The selected invoice does not belong to your active organization."
+                )
+        return value
+
+
+class RentCreditSerializer(serializers.ModelSerializer):
+    invoice_number = serializers.CharField(source="invoice.invoice_number", read_only=True)
+    tenant_name = serializers.CharField(source="tenant.full_name", read_only=True)
+    reviewed_by_name = serializers.CharField(source="reviewed_by.full_name", read_only=True, default=None)
+
+    class Meta:
+        model = RentCredit
+        fields = [
+            "id",
+            "organization",
+            "invoice",
+            "invoice_number",
+            "tenant",
+            "tenant_name",
+            "amount",
+            "reason",
+            "status",
+            "reviewed_by",
+            "reviewed_by_name",
+            "review_notes",
+            "reviewed_at",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = [
+            "id",
+            "organization",
+            "invoice_number",
+            "tenant_name",
+            "status",
+            "reviewed_by",
+            "reviewed_by_name",
+            "reviewed_at",
+            "created_at",
+            "updated_at",
+        ]
+
+    def validate_invoice(self, value):
+        request = self.context.get("request")
+        if request and hasattr(request, "organization_id"):
+            if value.organization_id != request.organization_id:
+                raise serializers.ValidationError(
+                    "The selected invoice does not belong to your active organization."
+                )
+        return value
+
+    def validate_tenant(self, value):
+        request = self.context.get("request")
+        if request and hasattr(request, "organization_id"):
+            if value.organization_id != request.organization_id:
+                raise serializers.ValidationError(
+                    "The selected tenant does not belong to your active organization."
                 )
         return value

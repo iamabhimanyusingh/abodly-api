@@ -1,12 +1,40 @@
 from django.utils import timezone
 from rest_framework import serializers
 
-from .models import MaintenanceRequest
+from .models import MaintenanceRequest, Vendor
+
+
+class VendorSerializer(serializers.ModelSerializer):
+    open_tickets_count = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Vendor
+        fields = [
+            "id",
+            "organization",
+            "name",
+            "company",
+            "specialty",
+            "email",
+            "phone",
+            "notes",
+            "is_active",
+            "open_tickets_count",
+            "created_at",
+            "updated_at",
+        ]
+        read_only_fields = ["id", "organization", "open_tickets_count", "created_at", "updated_at"]
+
+    def get_open_tickets_count(self, obj):
+        return obj.maintenance_requests.exclude(
+            status__in=[MaintenanceRequest.Status.RESOLVED, MaintenanceRequest.Status.CLOSED]
+        ).count()
 
 
 class MaintenanceRequestSerializer(serializers.ModelSerializer):
     unit_number = serializers.CharField(source="unit.unit_number", read_only=True)
     tenant_name = serializers.CharField(source="tenant.full_name", read_only=True, default=None)
+    vendor_name = serializers.CharField(source="vendor.name", read_only=True, default=None)
 
     class Meta:
         model = MaintenanceRequest
@@ -18,6 +46,8 @@ class MaintenanceRequestSerializer(serializers.ModelSerializer):
             "tenant",
             "tenant_name",
             "assigned_to",
+            "vendor",
+            "vendor_name",
             "title",
             "description",
             "category",
@@ -30,7 +60,15 @@ class MaintenanceRequestSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
-        read_only_fields = ["id", "organization", "unit_number", "tenant_name", "created_at", "updated_at"]
+        read_only_fields = [
+            "id",
+            "organization",
+            "unit_number",
+            "tenant_name",
+            "vendor_name",
+            "created_at",
+            "updated_at",
+        ]
 
     def validate_unit(self, value):
         request = self.context.get("request")
@@ -49,6 +87,17 @@ class MaintenanceRequestSerializer(serializers.ModelSerializer):
             if value.organization_id != request.organization_id:
                 raise serializers.ValidationError(
                     "The selected tenant does not belong to your active organization."
+                )
+        return value
+
+    def validate_vendor(self, value):
+        if value is None:
+            return value
+        request = self.context.get("request")
+        if request and hasattr(request, "organization_id"):
+            if value.organization_id != request.organization_id:
+                raise serializers.ValidationError(
+                    "The selected vendor does not belong to your active organization."
                 )
         return value
 

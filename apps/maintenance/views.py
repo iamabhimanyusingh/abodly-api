@@ -1,18 +1,33 @@
 import json
+from datetime import timedelta
 
 from django.conf import settings
-from rest_framework import status
+from django.utils import timezone
+from rest_framework import permissions, status
 from rest_framework.decorators import action
 from rest_framework.response import Response
+from rest_framework.views import APIView
 
 from apps.common.viewsets import OrgScopedViewSet
 
-from .models import MaintenanceRequest
-from .serializers import MaintenanceRequestSerializer
+from .models import MaintenanceRequest, Vendor, VendorMagicLink
+from .serializers import MaintenanceRequestSerializer, VendorSerializer
+
+
+class VendorViewSet(OrgScopedViewSet):
+    queryset = Vendor.objects.all()
+    serializer_class = VendorSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        specialty = self.request.query_params.get("specialty")
+        if specialty:
+            queryset = queryset.filter(specialty=specialty)
+        return queryset
 
 
 class MaintenanceRequestViewSet(OrgScopedViewSet):
-    queryset = MaintenanceRequest.objects.select_related("unit", "tenant", "assigned_to")
+    queryset = MaintenanceRequest.objects.select_related("unit", "tenant", "assigned_to", "vendor")
     serializer_class = MaintenanceRequestSerializer
 
     def get_queryset(self):
@@ -103,3 +118,118 @@ class MaintenanceRequestViewSet(OrgScopedViewSet):
             },
             status=status.HTTP_200_OK,
         )
+
+    @action(detail=True, methods=["post"], url_path="assign-vendor")
+    def assign_vendor(self, request, pk=None):
+        ticket = self.get_object()
+        vendor_id = request.data.get("vendor_id")
+        if not vendor_id:
+            return Response({"detail": "vendor_id is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        vendor = Vendor.objects.filter(id=vendor_id, organization_id=request.organization_id).first()
+        if not vendor:
+            return Response({"detail": "Vendor not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        ticket.vendor = vendor
+        if ticket.status == MaintenanceRequest.Status.OPEN:
+            ticket.status = MaintenanceRequest.Status.IN_PROGRESS
+        ticket.save(update_fields=["vendor", "status", "updated_at"])
+
+        expires_days = int(request.data.get("expires_days", 7))
+        link = VendorMagicLink.objects.create(
+            organization_id=request.organization_id,
+            vendor=vendor,
+            maintenance_request=ticket,
+            expires_at=timezone.now() + timedelta(days=expires_days),
+        )
+        return Response(
+            {
+                "token": str(link.token),
+                "expires_at": link.expires_at,
+                "vendor_name": vendor.name,
+                "ticket_id": str(ticket.id),
+            },
+            status=status.HTTP_200_OK,
+        )
+
+
+class VendorMagicLinkPortalView(APIView):
+    permission_classes = [permissions.AllowAny]
+    authentication_classes = []
+
+    def _get_link(self, token):
+        return (
+            VendorMagicLink.objects.select_related(
+                "vendor",
+                "organization",
+                "maintenance_request",
+                "maintenance_request__unit",
+                "maintenance_request__unit__property",
+            )
+            .filter(token=token)
+            .first()
+        )
+
+    def get(self, request, token):
+        link = self._get_link(token)
+        if not link:
+            return Response({"detail": "Magic link not found."}, status=status.HTTP_404_NOT_FOUND)
+        if link.is_expired():
+            return Response({"detail": "This magic link has expired or been revoked."}, status=status.HTTP_410_GONE)
+
+        ticket = link.maintenance_request
+        return Response(
+            {
+                "organization_name": link.organization.name,
+                "vendor_name": link.vendor.name,
+                "vendor_specialty": link.vendor.specialty,
+                "expires_at": link.expires_at,
+                "ticket": {
+                    "id": str(ticket.id),
+                    "title": ticket.title,
+                    "description": ticket.description,
+                    "category": ticket.category,
+                    "priority": ticket.priority,
+                    "status": ticket.status,
+                    "property_name": ticket.unit.property.name,
+                    "unit_number": ticket.unit.unit_number,
+                    "image_url": ticket.image_url,
+                    "estimated_cost": ticket.estimated_cost,
+                    "actual_cost": ticket.actual_cost,
+                },
+            }
+        )
+
+    def patch(self, request, token):
+        link = self._get_link(token)
+        if not link:
+            return Response({"detail": "Magic link not found."}, status=status.HTTP_404_NOT_FOUND)
+        if link.is_expired():
+            return Response({"detail": "This magic link has expired or been revoked."}, status=status.HTTP_410_GONE)
+
+        ticket = link.maintenance_request
+        allowed_statuses = (
+            MaintenanceRequest.Status.IN_PROGRESS,
+            MaintenanceRequest.Status.ON_HOLD,
+            MaintenanceRequest.Status.RESOLVED,
+        )
+        new_status = request.data.get("status")
+        update_fields = ["updated_at"]
+        if new_status:
+            if new_status not in allowed_statuses:
+                return Response(
+                    {"detail": f"Invalid status. Allowed: {', '.join(allowed_statuses)}"},
+                    status=status.HTTP_400_BAD_REQUEST,
+                )
+            ticket.status = new_status
+            update_fields.append("status")
+            if new_status == MaintenanceRequest.Status.RESOLVED and not ticket.resolved_at:
+                ticket.resolved_at = timezone.now()
+                update_fields.append("resolved_at")
+
+        if "actual_cost" in request.data:
+            ticket.actual_cost = request.data.get("actual_cost")
+            update_fields.append("actual_cost")
+
+        ticket.save(update_fields=update_fields)
+        return Response({"status": ticket.status, "actual_cost": ticket.actual_cost})

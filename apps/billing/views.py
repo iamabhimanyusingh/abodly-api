@@ -14,8 +14,8 @@ from rest_framework.views import APIView
 
 from apps.common.viewsets import OrgScopedViewSet
 
-from .models import Invoice, Payment
-from .serializers import InvoiceSerializer, PaymentSerializer
+from .models import Invoice, Payment, RentCredit
+from .serializers import InvoiceSerializer, PaymentSerializer, RentCreditSerializer
 
 
 class InvoiceViewSet(OrgScopedViewSet):
@@ -108,6 +108,58 @@ class PaymentViewSet(OrgScopedViewSet):
             queryset = queryset.filter(invoice_id=invoice_id)
 
         return queryset
+
+
+class RentCreditViewSet(OrgScopedViewSet):
+    queryset = RentCredit.objects.select_related("invoice", "tenant", "reviewed_by")
+    serializer_class = RentCreditSerializer
+
+    def get_queryset(self):
+        queryset = super().get_queryset()
+        credit_status = self.request.query_params.get("status")
+        if credit_status:
+            queryset = queryset.filter(status=credit_status)
+
+        invoice_id = self.request.query_params.get("invoice_id")
+        if invoice_id:
+            queryset = queryset.filter(invoice_id=invoice_id)
+
+        return queryset
+
+    @action(detail=True, methods=["post"], url_path="review")
+    def review(self, request, pk=None):
+        credit = self.get_object()
+        if credit.status != RentCredit.Status.PENDING:
+            return Response(
+                {"detail": "Only pending rent credits can be reviewed."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        decision = request.data.get("decision")
+        if decision not in (RentCredit.Status.APPROVED, RentCredit.Status.REJECTED):
+            return Response(
+                {"detail": "decision must be 'approved' or 'rejected'."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        with transaction.atomic():
+            credit.status = decision
+            credit.review_notes = request.data.get("review_notes", "")
+            credit.reviewed_by = request.user
+            credit.reviewed_at = timezone.now()
+            credit.save(update_fields=["status", "review_notes", "reviewed_by", "reviewed_at", "updated_at"])
+
+            if decision == RentCredit.Status.APPROVED:
+                invoice = credit.invoice
+                invoice.amount_due = max(Decimal("0.00"), invoice.amount_due - credit.amount)
+                if invoice.amount_paid >= invoice.amount_due:
+                    invoice.status = Invoice.Status.PAID
+                    invoice.paid_at = invoice.paid_at or timezone.now()
+                elif invoice.amount_paid > 0:
+                    invoice.status = Invoice.Status.PARTIAL
+                invoice.save(update_fields=["amount_due", "status", "paid_at", "updated_at"])
+
+        return Response(RentCreditSerializer(credit).data)
 
 
 class RazorpayWebhookView(APIView):
