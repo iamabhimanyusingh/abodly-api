@@ -2,6 +2,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import environ
+from corsheaders.defaults import default_headers
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 
@@ -111,6 +112,10 @@ AUTH_USER_MODEL = "accounts.User"
 CORS_ALLOWED_ORIGINS = [
     origin.strip() for origin in env("CORS_ALLOWED_ORIGINS") if origin.strip()
 ]
+CORS_ALLOW_HEADERS = (
+    *default_headers,
+    "x-organization-id",
+)
 
 # Django REST Framework
 REST_FRAMEWORK = {
