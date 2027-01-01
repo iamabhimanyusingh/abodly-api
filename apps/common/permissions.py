@@ -1,4 +1,7 @@
-from rest_framework.permissions import BasePermission
+from rest_framework.permissions import SAFE_METHODS, BasePermission
+
+STAFF_ROLES = ("owner", "admin", "staff")
+ADMIN_ROLES = ("owner", "admin")
 
 
 class IsOrgMember(BasePermission):
@@ -31,7 +34,32 @@ class IsOrgMember(BasePermission):
         request.organization_id = membership.organization_id
         request.organization = membership.organization
         request.membership = membership
+        request.organization_role = membership.role
         return True
+
+
+class IsOrgStaffOrAbove(IsOrgMember):
+    """Requires active membership with owner, admin, or staff role."""
+
+    message = "Only organization owners, admins, or staff can perform this action."
+
+    def has_permission(self, request, view):
+        if not super().has_permission(request, view):
+            return False
+        return request.membership.role in STAFF_ROLES
+
+
+class IsOrgStaffOrAboveOrReadOnly(IsOrgMember):
+    """Allows safe methods for org members; write operations require owner, admin, or staff."""
+
+    message = "Only organization owners, admins, or staff can modify this resource."
+
+    def has_permission(self, request, view):
+        if not super().has_permission(request, view):
+            return False
+        if request.method in SAFE_METHODS:
+            return True
+        return request.membership.role in STAFF_ROLES
 
 
 class IsOrgAdminOrOwner(IsOrgMember):
@@ -42,4 +70,17 @@ class IsOrgAdminOrOwner(IsOrgMember):
     def has_permission(self, request, view):
         if not super().has_permission(request, view):
             return False
-        return request.membership.role in ("owner", "admin")
+        return request.membership.role in ADMIN_ROLES
+
+
+class IsOrgAdminOrOwnerOrReadOnly(IsOrgStaffOrAbove):
+    """Allows safe methods for owner/admin/staff; writes require owner or admin."""
+
+    message = "Only organization owners and admins can modify this resource."
+
+    def has_permission(self, request, view):
+        if not super().has_permission(request, view):
+            return False
+        if request.method in SAFE_METHODS:
+            return True
+        return request.membership.role in ADMIN_ROLES

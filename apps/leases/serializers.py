@@ -23,6 +23,24 @@ class TenantSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["id", "organization", "created_at", "updated_at"]
 
+    def validate_user(self, value):
+        if value is None:
+            return value
+        request = self.context.get("request")
+        if request and hasattr(request, "organization_id"):
+            from apps.accounts.models import OrganizationMember
+
+            is_member = OrganizationMember.objects.filter(
+                organization_id=request.organization_id,
+                user=value,
+                is_active=True,
+            ).exists()
+            if not is_member:
+                raise serializers.ValidationError(
+                    "The selected user is not an active member of your organization."
+                )
+        return value
+
 
 class LeaseSerializer(serializers.ModelSerializer):
     tenant_name = serializers.CharField(source="tenant.full_name", read_only=True)

@@ -9,14 +9,14 @@ Every resource is strictly isolated per organization via the `X-Organization-ID`
 ## Tech Stack
 
 - **Framework:** Django 5.2, Django REST Framework 3.18
-- **Auth:** `djangorestframework-simplejwt` (60 min access / 7 day rotating refresh tokens)
+- **Auth:** `djangorestframework-simplejwt` (60 min access / 7 day rotating refresh tokens with server-side `token_blacklist` & logout revocation), `PasswordComplexityValidator`, scoped DRF auth throttling (`auth_login: 10/min`, `auth_register: 5/min`, `auth_refresh: 20/min`)
 - **Database:** PostgreSQL (`DATABASE_URL`, e.g., Neon) with automatic SQLite fallback for local dev/CI
 - **Cache / Queue Config:** Redis (`REDIS_URL`, e.g., Upstash)
 - **API Docs:** `drf-spectacular` (OpenAPI 3 + Swagger UI)
 - **Integrations:**
   - **Razorpay:** Order creation & HMAC-SHA256 verified webhooks
   - **Cloudinary:** Multi-tenant media/document uploads
-  - **Google Gemini (`google-genai`):** `gemini-2.5-flash` maintenance request triage
+  - **Google Gemini (`google-genai`):** `gemini-3.5-flash-lite` maintenance request triage (configurable via `GEMINI_MODEL`)
   - **Brevo:** Configured via `BREVO_API_KEY`
 - **Production Serving:** Gunicorn + WhiteNoise (`CompressedManifestStaticFilesStorage`)
 - **Quality & CI:** `pytest`, `pytest-django`, `ruff`, GitHub Actions
@@ -31,20 +31,25 @@ abodly-api/
 │   └── workflows/
 │       └── ci.yml                  # Ruff lint + Django check + pytest CI pipeline
 ├── apps/
-│   ├── accounts/                   # Custom email User, Organization, OrganizationMember, StaffInvite, JWT auth
-│   ├── billing/                    # Invoice, Payment, Razorpay create-order action & webhook handler
-│   ├── common/                     # IsOrgMember permission, OrgScopedViewSet, DashboardSummaryView, FileUploadView
+│   ├── accounts/                   # Custom email User, Organization, OrganizationMember, StaffInvite, PasswordResetToken, validators, JWT auth
+│   ├── billing/                    # Invoice, Payment, RentCredit, Razorpay create-order action & locked idempotent webhook handler
+│   ├── common/                     # IsOrgMember/Staff/Admin permissions, OrgScopedViewSet, DashboardSummaryView, FileUploadView, seed_demo command
 │   ├── leases/                     # Tenant, Lease (auto-syncs Unit occupied/vacant status)
-│   ├── maintenance/                # MaintenanceRequest + Gemini AI auto-triage preview action
+│   ├── maintenance/                # Vendor, VendorMagicLink, MaintenanceRequest + Gemini AI auto-triage preview action
 │   └── properties/                 # Property, Unit
 ├── config/
 │   ├── settings.py                 # Environment-driven Django, DRF, SimpleJWT, CORS, WhiteNoise, Spectacular config
 │   ├── urls.py                     # Root URL routing, /health/, OpenAPI schema & Swagger UI
 │   └── wsgi.py
 ├── tests/
-│   ├── conftest.py                 # Reusable multi-tenant fixtures (orgs, users, JWT clients, sample records)
+│   ├── conftest.py                 # Reusable multi-tenant fixtures (orgs, users, JWT clients, cache reset)
+│   ├── test_accounts_team_and_auth.py # Register (owner/tenant), profile update, delete account, org settings, invites, password reset
+│   ├── test_auth_security.py       # Weak/strong passwords, generic login failure, logout refresh blacklisting
 │   ├── test_razorpay_webhook.py    # Signature verification, payment.captured idempotency, payment.failed tests
-│   └── test_tenant_isolation.py    # Missing/cross-org header checks, CRUD isolation, FK & dashboard scoping
+│   ├── test_rbac.py                # Role matrix checks & strict tenant row-scoping
+│   ├── test_seed_demo.py           # Idempotency & --reset preservation checks
+│   ├── test_tenant_isolation.py    # Missing/cross-org header checks, CRUD isolation, FK & dashboard scoping
+│   └── test_vendors_and_rent_credits.py # Vendor magic-link portal & rent credit review flow
 ├── build.sh                        # Render build script (install, collectstatic, migrate)
 ├── manage.py
 ├── pyproject.toml                  # Ruff lint configuration
@@ -150,10 +155,17 @@ Endpoints marked **Org** also require `X-Organization-ID: <org_uuid>`.
 
 | Method | Path | Auth | Description |
 | --- | --- | --- | --- |
-| `POST` | `/api/v1/auth/register/` | Public | Atomically creates `User`, `Organization` (unique slug), and `owner` membership; returns `user`, `organization`, and JWT `tokens` (`access`, `refresh`) |
-| `POST` | `/api/v1/auth/login/` | Public | Obtain SimpleJWT `access` and `refresh` tokens (`email`, `password`) |
-| `POST` | `/api/v1/auth/refresh/` | Public | Rotate and refresh JWT tokens |
-| `GET` | `/api/v1/auth/me/` | JWT | Returns authenticated user profile with nested `memberships` |
+| `POST` | `/api/v1/auth/register/` | Public | Atomically creates `User`, `Organization`, and membership (`role`: `owner` or `tenant`; auto-creates linked `Tenant` profile when `tenant`); throttled (`5/min`) |
+| `POST` | `/api/v1/auth/login/` | Public | Obtain SimpleJWT `access` and `refresh` tokens (`email`, `password`) with generic failure message; throttled (`10/min`) |
+| `POST` | `/api/v1/auth/refresh/` | Public | Rotate and blacklist refresh tokens; throttled (`20/min`) |
+| `POST` | `/api/v1/auth/logout/` | JWT | Blacklists provided `refresh` token server-side (`204 No Content`) |
+| `GET/PATCH/DELETE` | `/api/v1/auth/me/` | JWT | Retrieve/update profile (`full_name`, `phone`), or delete account (requires current `password`) |
+| `GET/PATCH` | `/api/v1/auth/organization/` | Org | Minimal payload for `tenant`; full settings for `staff+`; updates require `owner`/`admin` |
+| `CRUD` | `/api/v1/auth/members/` | Org (`owner`/`admin`) | Manage team members (excludes `tenant` role by default; pass `?include_tenants=true` to include) |
+| `CRUD` | `/api/v1/auth/invites/` | Org (`owner`/`admin`) | Manage staff/tenant invites (+ `POST /api/v1/auth/invites/{id}/revoke/`) |
+| `GET/POST` | `/api/v1/auth/invites/accept/` | Public | Preview or accept invite token (auto-links matching `Tenant` record when `role="tenant"`) |
+| `POST` | `/api/v1/auth/forgot-password/` | Public | Request password reset token (returns `dev_token` when `DEBUG` or `BREVO_API_KEY` unset) |
+| `POST` | `/api/v1/auth/reset-password/` | Public | Reset password using single-use token (validated with `PasswordComplexityValidator`) |
 
 ### Dashboard & Uploads (`apps/common/`)
 
@@ -207,6 +219,25 @@ Endpoints marked **Org** also require `X-Organization-ID: <org_uuid>`.
 - **`maintenance.MaintenanceRequest`** — UUID PK, `organization`, `unit`, optional `tenant`, optional `assigned_to`, `title`, `description`, `category`, `priority`, `status`, `image_url`, `estimated_cost`, `actual_cost`, `resolved_at`
 - **`billing.Invoice`** — UUID PK, `organization`, `lease`, `tenant`, `invoice_number`, billing period & due dates, `amount_due`, `amount_paid`, `status` (`draft \| unpaid \| partial \| paid \| overdue \| void`), indexed `razorpay_order_id`, `notes`, `paid_at`
 - **`billing.Payment`** — UUID PK, `organization`, `invoice`, `amount`, `method` (`razorpay \| cash \| bank_transfer \| upi \| other`), `status` (`pending \| captured \| failed \| refunded`), `razorpay_order_id`, unique nullable `razorpay_payment_id`, `failure_reason`, `paid_at`
+
+---
+
+## Demo Seed Data
+
+Seed an isolated demo workspace (`Abodly Demo Estates`, slug: `abodly-demo`):
+
+```bash
+python manage.py seed_demo          # Idempotent (skips if demo org exists)
+python manage.py seed_demo --reset  # Clears only demo org data and rebuilds
+```
+
+Demo accounts (password for all: `Demo@1234`):
+- `owner@demo.abodly.app` (`owner`)
+- `staff@demo.abodly.app` (`staff`, with `accepted` invite record)
+- `tenant@demo.abodly.app` (`tenant`, linked to active lease + unpaid/paid invoices + pending credit)
+- `tenant2@demo.abodly.app` (`tenant`, for verifying row-scoped isolation)
+
+Also includes a `pending` admin invite (`admin-invite@demo.abodly.app`) for testing Copy Link & Revoke.
 
 ---
 

@@ -1,20 +1,27 @@
 import json
+import logging
 from datetime import timedelta
 
 from django.conf import settings
 from django.utils import timezone
 from rest_framework import permissions, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import ValidationError
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.common.permissions import IsOrgMember, IsOrgStaffOrAbove
 from apps.common.viewsets import OrgScopedViewSet
+from apps.leases.models import Lease, Tenant
 
 from .models import MaintenanceRequest, Vendor, VendorMagicLink
 from .serializers import MaintenanceRequestSerializer, VendorSerializer
 
+logger = logging.getLogger(__name__)
+
 
 class VendorViewSet(OrgScopedViewSet):
+    permission_classes = [IsOrgStaffOrAbove]
     queryset = Vendor.objects.all()
     serializer_class = VendorSerializer
 
@@ -30,8 +37,16 @@ class MaintenanceRequestViewSet(OrgScopedViewSet):
     queryset = MaintenanceRequest.objects.select_related("unit", "tenant", "assigned_to", "vendor")
     serializer_class = MaintenanceRequestSerializer
 
+    def get_permissions(self):
+        if self.action in ("update", "partial_update", "destroy", "assign_vendor"):
+            return [IsOrgStaffOrAbove()]
+        return [IsOrgMember()]
+
     def get_queryset(self):
         queryset = super().get_queryset()
+        if getattr(self.request, "organization_role", None) == "tenant":
+            queryset = queryset.filter(tenant__user=self.request.user)
+
         req_status = self.request.query_params.get("status")
         if req_status:
             queryset = queryset.filter(status=req_status)
@@ -53,6 +68,36 @@ class MaintenanceRequestViewSet(OrgScopedViewSet):
             queryset = queryset.filter(tenant_id=tenant_id)
 
         return queryset
+
+    def perform_create(self, serializer):
+        if getattr(self.request, "organization_role", None) == "tenant":
+            tenant_profile = Tenant.objects.filter(
+                organization_id=self.request.organization_id,
+                user=self.request.user,
+            ).first()
+            if not tenant_profile:
+                raise ValidationError(
+                    {"detail": "No tenant profile is linked to your account in this organization."}
+                )
+            active_lease = Lease.objects.filter(
+                organization_id=self.request.organization_id,
+                tenant=tenant_profile,
+                status=Lease.Status.ACTIVE,
+            ).first()
+            if not active_lease:
+                raise ValidationError(
+                    {"detail": "You must have an active lease to submit a maintenance request."}
+                )
+            serializer.save(
+                organization_id=self.request.organization_id,
+                tenant=tenant_profile,
+                unit=active_lease.unit,
+            )
+            return
+
+        if not serializer.validated_data.get("unit"):
+            raise ValidationError({"unit": "This field is required."})
+        super().perform_create(serializer)
 
     @action(detail=False, methods=["post"], url_path="triage")
     def triage(self, request):
@@ -88,17 +133,31 @@ class MaintenanceRequestViewSet(OrgScopedViewSet):
         )
 
         client = genai.Client(api_key=settings.GEMINI_API_KEY)
-        ai_response = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
-        )
+        model_name = getattr(settings, "GEMINI_MODEL", "gemini-3.5-flash-lite")
+        try:
+            ai_response = client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+        except Exception:
+            logger.exception("Gemini AI triage failed for model=%s", model_name)
+            return Response(
+                {"detail": "AI triage service is temporarily unavailable. Please try again."},
+                status=status.HTTP_503_SERVICE_UNAVAILABLE,
+            )
 
         try:
             suggestion = json.loads(ai_response.text)
         except (TypeError, ValueError):
             return Response(
                 {"detail": "Failed to parse triage response from Gemini."},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+
+        if not isinstance(suggestion, dict):
+            return Response(
+                {"detail": "Invalid triage response format from Gemini."},
                 status=status.HTTP_502_BAD_GATEWAY,
             )
 
@@ -110,11 +169,15 @@ class MaintenanceRequestViewSet(OrgScopedViewSet):
         if suggested_priority not in valid_priorities:
             suggested_priority = MaintenanceRequest.Priority.MEDIUM
 
+        reasoning = suggestion.get("reasoning", "")
+        if not isinstance(reasoning, str):
+            reasoning = ""
+
         return Response(
             {
                 "category": suggested_category,
                 "priority": suggested_priority,
-                "reasoning": suggestion.get("reasoning", ""),
+                "reasoning": reasoning,
             },
             status=status.HTTP_200_OK,
         )

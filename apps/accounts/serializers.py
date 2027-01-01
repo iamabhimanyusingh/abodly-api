@@ -1,9 +1,13 @@
 from datetime import timedelta
 
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.utils import timezone
 from django.utils.text import slugify
 from rest_framework import serializers
+from rest_framework_simplejwt.exceptions import AuthenticationFailed
+from rest_framework_simplejwt.serializers import TokenObtainPairSerializer
 from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import Organization, OrganizationMember, PasswordResetToken, StaffInvite, User
@@ -68,12 +72,44 @@ class UserSerializer(serializers.ModelSerializer):
         read_only_fields = ["id", "is_active", "created_at", "updated_at"]
 
 
+class GenericTokenObtainPairSerializer(TokenObtainPairSerializer):
+    """Prevents account enumeration by returning a generic auth failure message."""
+
+    default_error_messages = {
+        "no_active_account": "Invalid email or password.",
+    }
+
+    def validate(self, attrs):
+        try:
+            return super().validate(attrs)
+        except AuthenticationFailed:
+            raise AuthenticationFailed(
+                "Invalid email or password.",
+                code="no_active_account",
+            )
+
+
+def _validate_strong_password(password):
+    try:
+        validate_password(password)
+    except DjangoValidationError as exc:
+        raise serializers.ValidationError(list(exc.messages))
+
+
 class RegisterSerializer(serializers.Serializer):
     email = serializers.EmailField()
     password = serializers.CharField(write_only=True, min_length=8)
     full_name = serializers.CharField(max_length=255)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True, default="")
     organization_name = serializers.CharField(max_length=255)
+    role = serializers.ChoiceField(
+        choices=(OrganizationMember.Role.OWNER, OrganizationMember.Role.TENANT),
+        default=OrganizationMember.Role.OWNER,
+    )
+
+    def validate_password(self, value):
+        _validate_strong_password(value)
+        return value
 
     def validate_email(self, value):
         normalized = value.strip().lower()
@@ -85,6 +121,7 @@ class RegisterSerializer(serializers.Serializer):
     def create(self, validated_data):
         organization_name = validated_data.pop("organization_name")
         password = validated_data.pop("password")
+        role = validated_data.pop("role", OrganizationMember.Role.OWNER)
 
         user = User.objects.create_user(
             email=validated_data["email"],
@@ -101,8 +138,19 @@ class RegisterSerializer(serializers.Serializer):
         OrganizationMember.objects.create(
             organization=organization,
             user=user,
-            role=OrganizationMember.Role.OWNER,
+            role=role,
         )
+
+        if role == OrganizationMember.Role.TENANT:
+            from apps.leases.models import Tenant
+
+            Tenant.objects.create(
+                organization=organization,
+                user=user,
+                full_name=user.full_name,
+                email=user.email,
+                phone=user.phone,
+            )
 
         refresh = RefreshToken.for_user(user)
         return {
@@ -192,6 +240,11 @@ class AcceptInviteSerializer(serializers.Serializer):
     password = serializers.CharField(write_only=True, min_length=8, required=False)
     phone = serializers.CharField(max_length=20, required=False, allow_blank=True, default="")
 
+    def validate_password(self, value):
+        if value:
+            _validate_strong_password(value)
+        return value
+
     @transaction.atomic
     def create(self, validated_data):
         invite = StaffInvite.objects.select_related("organization").filter(
@@ -225,6 +278,18 @@ class AcceptInviteSerializer(serializers.Serializer):
             user=user,
             defaults={"role": invite.role, "is_active": True},
         )
+        if invite.role == OrganizationMember.Role.TENANT:
+            from apps.leases.models import Tenant
+
+            Tenant.objects.update_or_create(
+                organization=invite.organization,
+                email=user.email.lower(),
+                defaults={
+                    "user": user,
+                    "full_name": user.full_name,
+                    "phone": user.phone,
+                },
+            )
         invite.status = StaffInvite.Status.ACCEPTED
         invite.save(update_fields=["status"])
 
@@ -256,6 +321,10 @@ class ForgotPasswordSerializer(serializers.Serializer):
 class ResetPasswordSerializer(serializers.Serializer):
     token = serializers.UUIDField()
     password = serializers.CharField(write_only=True, min_length=8)
+
+    def validate_password(self, value):
+        _validate_strong_password(value)
+        return value
 
     @transaction.atomic
     def save(self, **kwargs):

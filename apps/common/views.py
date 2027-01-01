@@ -8,14 +8,14 @@ from rest_framework.response import Response
 from rest_framework.views import APIView
 
 from apps.billing.models import Invoice
-from apps.common.permissions import IsOrgMember
+from apps.common.permissions import IsOrgMember, IsOrgStaffOrAbove
 from apps.leases.models import Lease, Tenant
 from apps.maintenance.models import MaintenanceRequest
 from apps.properties.models import Property, Unit
 
 
 class DashboardSummaryView(APIView):
-    permission_classes = [IsOrgMember]
+    permission_classes = [IsOrgStaffOrAbove]
 
     def get(self, request):
         org_id = request.organization_id
@@ -110,6 +110,13 @@ class FileUploadView(APIView):
     parser_classes = [MultiPartParser, FormParser]
 
     ALLOWED_FOLDERS = ("maintenance", "leases", "tenants", "misc")
+    ALLOWED_CONTENT_TYPES = (
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "application/pdf",
+    )
+    ALLOWED_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".pdf")
     MAX_UPLOAD_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB
 
     def post(self, request):
@@ -117,6 +124,21 @@ class FileUploadView(APIView):
         if not uploaded_file:
             return Response(
                 {"detail": "No file provided. Include a 'file' field in multipart form data."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        file_name = (uploaded_file.name or "").lower()
+        content_type = (uploaded_file.content_type or "").lower()
+        if (
+            not file_name.endswith(self.ALLOWED_EXTENSIONS)
+            or (content_type and content_type not in self.ALLOWED_CONTENT_TYPES)
+        ):
+            return Response(
+                {
+                    "detail": (
+                        "Unsupported file type. Allowed formats: JPEG, PNG, WebP, and PDF."
+                    )
+                },
                 status=status.HTTP_400_BAD_REQUEST,
             )
 

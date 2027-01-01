@@ -2,6 +2,7 @@ from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
+from django.core.cache import cache
 from rest_framework.test import APIClient
 from rest_framework_simplejwt.tokens import RefreshToken
 
@@ -10,6 +11,13 @@ from apps.billing.models import Invoice
 from apps.leases.models import Lease, Tenant
 from apps.maintenance.models import MaintenanceRequest
 from apps.properties.models import Property, Unit
+
+
+@pytest.fixture(autouse=True)
+def _clear_cache_between_tests():
+    cache.clear()
+    yield
+    cache.clear()
 
 
 @pytest.fixture

@@ -3,7 +3,11 @@ from rest_framework import status, viewsets
 from rest_framework.decorators import action
 from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
+from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.tokens import RefreshToken
+from rest_framework_simplejwt.views import TokenObtainPairView, TokenRefreshView
 
 from apps.common.permissions import IsOrgAdminOrOwner, IsOrgMember
 from apps.common.viewsets import OrgScopedViewSet
@@ -12,6 +16,7 @@ from .models import OrganizationMember, StaffInvite
 from .serializers import (
     AcceptInviteSerializer,
     ForgotPasswordSerializer,
+    GenericTokenObtainPairSerializer,
     OrganizationMemberDetailSerializer,
     OrganizationSerializer,
     RegisterSerializer,
@@ -22,8 +27,41 @@ from .serializers import (
 )
 
 
+class LoginView(TokenObtainPairView):
+    serializer_class = GenericTokenObtainPairSerializer
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth_login"
+
+
+class RefreshView(TokenRefreshView):
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth_refresh"
+
+
+class LogoutView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        refresh_token = request.data.get("refresh")
+        if not refresh_token:
+            return Response(
+                {"detail": "Refresh token is required."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        try:
+            RefreshToken(refresh_token).blacklist()
+        except TokenError:
+            return Response(
+                {"detail": "Invalid or expired refresh token."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+
 class RegisterView(APIView):
     permission_classes = [AllowAny]
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = "auth_register"
 
     def post(self, request):
         serializer = RegisterSerializer(data=request.data)
@@ -45,11 +83,29 @@ class MeView(APIView):
         serializer.save()
         return Response(UserSerializer(request.user).data)
 
+    def delete(self, request):
+        password = request.data.get("password")
+        if not password or not request.user.check_password(password):
+            return Response(
+                {"detail": "Please provide your current password to delete your account."},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+        request.user.delete()
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
 
 class OrganizationDetailView(APIView):
     permission_classes = [IsOrgMember]
 
     def get(self, request):
+        if request.organization_role == OrganizationMember.Role.TENANT:
+            return Response(
+                {
+                    "id": str(request.organization.id),
+                    "name": request.organization.name,
+                    "currency": request.organization.currency,
+                }
+            )
         return Response(OrganizationSerializer(request.organization).data)
 
     def patch(self, request):
@@ -72,18 +128,20 @@ class OrganizationDetailView(APIView):
 
 
 class OrganizationMemberViewSet(viewsets.ModelViewSet):
-    permission_classes = [IsOrgMember]
+    permission_classes = [IsOrgAdminOrOwner]
     serializer_class = OrganizationMemberDetailSerializer
     queryset = OrganizationMember.objects.select_related("user")
     http_method_names = ["get", "patch", "delete", "head", "options"]
 
-    def get_permissions(self):
-        if self.action in ("partial_update", "update", "destroy"):
-            return [IsOrgAdminOrOwner()]
-        return [IsOrgMember()]
-
     def get_queryset(self):
-        return super().get_queryset().filter(organization_id=self.request.organization_id)
+        queryset = super().get_queryset().filter(organization_id=self.request.organization_id)
+        include_tenants = self.request.query_params.get("include_tenants") == "true"
+        role_filter = self.request.query_params.get("role")
+        if role_filter:
+            return queryset.filter(role=role_filter)
+        if not include_tenants:
+            queryset = queryset.exclude(role=OrganizationMember.Role.TENANT)
+        return queryset
 
 
 class StaffInviteViewSet(OrgScopedViewSet):

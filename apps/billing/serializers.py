@@ -56,6 +56,15 @@ class InvoiceSerializer(serializers.ModelSerializer):
                 )
         return value
 
+    def validate(self, attrs):
+        lease = attrs.get("lease", getattr(self.instance, "lease", None))
+        tenant = attrs.get("tenant", getattr(self.instance, "tenant", None))
+        if lease and tenant and lease.tenant_id != tenant.id:
+            raise serializers.ValidationError(
+                {"tenant": "The selected tenant does not match the lease's tenant."}
+            )
+        return attrs
+
 
 class PaymentSerializer(serializers.ModelSerializer):
     class Meta:
@@ -131,6 +140,15 @@ class RentCreditSerializer(serializers.ModelSerializer):
                     "The selected invoice does not belong to your active organization."
                 )
         return value
+
+    def validate(self, attrs):
+        invoice = attrs.get("invoice", getattr(self.instance, "invoice", None))
+        tenant = attrs.get("tenant", getattr(self.instance, "tenant", None))
+        if invoice and tenant and invoice.tenant_id != tenant.id:
+            raise serializers.ValidationError(
+                {"tenant": "The selected tenant does not match the invoice's tenant."}
+            )
+        return attrs
 
     def validate_tenant(self, value):
         request = self.context.get("request")

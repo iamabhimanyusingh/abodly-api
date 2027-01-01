@@ -9,11 +9,18 @@ from django.db.models import Sum
 from django.utils import timezone
 from rest_framework import permissions, status
 from rest_framework.decorators import action
+from rest_framework.exceptions import PermissionDenied
+from rest_framework.permissions import SAFE_METHODS
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.common.permissions import IsOrgAdminOrOwner
+from apps.common.permissions import (
+    IsOrgAdminOrOwner,
+    IsOrgMember,
+    IsOrgStaffOrAbove,
+)
 from apps.common.viewsets import OrgScopedViewSet
+from apps.leases.models import Tenant
 
 from .models import Invoice, Payment, RentCredit
 from .serializers import InvoiceSerializer, PaymentSerializer, RentCreditSerializer
@@ -23,8 +30,16 @@ class InvoiceViewSet(OrgScopedViewSet):
     queryset = Invoice.objects.select_related("lease", "lease__unit", "tenant")
     serializer_class = InvoiceSerializer
 
+    def get_permissions(self):
+        if self.action == "create_order" or self.request.method in SAFE_METHODS:
+            return [IsOrgMember()]
+        return [IsOrgAdminOrOwner()]
+
     def get_queryset(self):
         queryset = super().get_queryset()
+        if getattr(self.request, "organization_role", None) == "tenant":
+            queryset = queryset.filter(tenant__user=self.request.user)
+
         inv_status = self.request.query_params.get("status")
         if inv_status:
             queryset = queryset.filter(status=inv_status)
@@ -98,8 +113,16 @@ class PaymentViewSet(OrgScopedViewSet):
     queryset = Payment.objects.select_related("invoice")
     serializer_class = PaymentSerializer
 
+    def get_permissions(self):
+        if self.request.method in SAFE_METHODS:
+            return [IsOrgMember()]
+        return [IsOrgAdminOrOwner()]
+
     def get_queryset(self):
         queryset = super().get_queryset()
+        if getattr(self.request, "organization_role", None) == "tenant":
+            queryset = queryset.filter(invoice__tenant__user=self.request.user)
+
         pay_status = self.request.query_params.get("status")
         if pay_status:
             queryset = queryset.filter(status=pay_status)
@@ -115,8 +138,16 @@ class RentCreditViewSet(OrgScopedViewSet):
     queryset = RentCredit.objects.select_related("invoice", "tenant", "reviewed_by")
     serializer_class = RentCreditSerializer
 
+    def get_permissions(self):
+        if self.action in ("update", "partial_update", "destroy"):
+            return [IsOrgStaffOrAbove()]
+        return super().get_permissions()
+
     def get_queryset(self):
         queryset = super().get_queryset()
+        if getattr(self.request, "organization_role", None) == "tenant":
+            queryset = queryset.filter(tenant__user=self.request.user)
+
         credit_status = self.request.query_params.get("status")
         if credit_status:
             queryset = queryset.filter(status=credit_status)
@@ -126,6 +157,24 @@ class RentCreditViewSet(OrgScopedViewSet):
             queryset = queryset.filter(invoice_id=invoice_id)
 
         return queryset
+
+    def perform_create(self, serializer):
+        if getattr(self.request, "organization_role", None) == "tenant":
+            tenant_profile = Tenant.objects.filter(
+                organization_id=self.request.organization_id,
+                user=self.request.user,
+            ).first()
+            if not tenant_profile:
+                raise PermissionDenied("No tenant profile linked to your account in this organization.")
+            invoice = serializer.validated_data.get("invoice")
+            if invoice and invoice.tenant_id != tenant_profile.id:
+                raise PermissionDenied("You can only request rent credits for your own invoices.")
+            serializer.save(
+                organization_id=self.request.organization_id,
+                tenant=tenant_profile,
+            )
+            return
+        super().perform_create(serializer)
 
     @action(
         detail=True,
@@ -215,14 +264,26 @@ class RazorpayWebhookView(APIView):
         if not order_id:
             return Response({"status": "ignored", "reason": "missing order_id"}, status=status.HTTP_200_OK)
 
-        invoice = Invoice.objects.filter(razorpay_order_id=order_id).first()
-        if not invoice:
-            return Response({"status": "ignored", "reason": "invoice not found"}, status=status.HTTP_200_OK)
-
         with transaction.atomic():
+            invoice = (
+                Invoice.objects.select_for_update()
+                .filter(razorpay_order_id=order_id)
+                .first()
+            )
+            if not invoice:
+                return Response(
+                    {"status": "ignored", "reason": "invoice not found"},
+                    status=status.HTTP_200_OK,
+                )
+
             if event in ("payment.captured", "order.paid"):
                 if payment_id and Payment.objects.filter(
                     razorpay_payment_id=payment_id,
+                    status=Payment.Status.CAPTURED,
+                ).exists():
+                    return Response({"status": "duplicate"}, status=status.HTTP_200_OK)
+                if not payment_id and Payment.objects.filter(
+                    razorpay_order_id=order_id,
                     status=Payment.Status.CAPTURED,
                 ).exists():
                     return Response({"status": "duplicate"}, status=status.HTTP_200_OK)

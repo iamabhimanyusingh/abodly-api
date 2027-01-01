@@ -69,6 +69,9 @@ class MaintenanceRequestSerializer(serializers.ModelSerializer):
             "created_at",
             "updated_at",
         ]
+        extra_kwargs = {
+            "unit": {"required": False},
+        }
 
     def validate_unit(self, value):
         request = self.context.get("request")
@@ -87,6 +90,24 @@ class MaintenanceRequestSerializer(serializers.ModelSerializer):
             if value.organization_id != request.organization_id:
                 raise serializers.ValidationError(
                     "The selected tenant does not belong to your active organization."
+                )
+        return value
+
+    def validate_assigned_to(self, value):
+        if value is None:
+            return value
+        request = self.context.get("request")
+        if request and hasattr(request, "organization_id"):
+            from apps.accounts.models import OrganizationMember
+
+            is_member = OrganizationMember.objects.filter(
+                organization_id=request.organization_id,
+                user=value,
+                is_active=True,
+            ).exists()
+            if not is_member:
+                raise serializers.ValidationError(
+                    "The assigned user is not an active member of your organization."
                 )
         return value
 
