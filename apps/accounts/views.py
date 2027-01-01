@@ -5,7 +5,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from apps.common.permissions import IsOrgMember
+from apps.common.permissions import IsOrgAdminOrOwner, IsOrgMember
 from apps.common.viewsets import OrgScopedViewSet
 
 from .models import OrganizationMember, StaffInvite
@@ -77,11 +77,17 @@ class OrganizationMemberViewSet(viewsets.ModelViewSet):
     queryset = OrganizationMember.objects.select_related("user")
     http_method_names = ["get", "patch", "delete", "head", "options"]
 
+    def get_permissions(self):
+        if self.action in ("partial_update", "update", "destroy"):
+            return [IsOrgAdminOrOwner()]
+        return [IsOrgMember()]
+
     def get_queryset(self):
         return super().get_queryset().filter(organization_id=self.request.organization_id)
 
 
 class StaffInviteViewSet(OrgScopedViewSet):
+    permission_classes = [IsOrgAdminOrOwner]
     queryset = StaffInvite.objects.select_related("organization", "invited_by")
     serializer_class = StaffInviteSerializer
     http_method_names = ["get", "post", "delete", "head", "options"]

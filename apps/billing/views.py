@@ -12,6 +12,7 @@ from rest_framework.decorators import action
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from apps.common.permissions import IsOrgAdminOrOwner
 from apps.common.viewsets import OrgScopedViewSet
 
 from .models import Invoice, Payment, RentCredit
@@ -126,7 +127,12 @@ class RentCreditViewSet(OrgScopedViewSet):
 
         return queryset
 
-    @action(detail=True, methods=["post"], url_path="review")
+    @action(
+        detail=True,
+        methods=["post"],
+        url_path="review",
+        permission_classes=[IsOrgAdminOrOwner],
+    )
     def review(self, request, pk=None):
         credit = self.get_object()
         if credit.status != RentCredit.Status.PENDING:

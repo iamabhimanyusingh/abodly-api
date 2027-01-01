@@ -32,3 +32,14 @@ class IsOrgMember(BasePermission):
         request.organization = membership.organization
         request.membership = membership
         return True
+
+
+class IsOrgAdminOrOwner(IsOrgMember):
+    """Requires active membership with owner or admin role."""
+
+    message = "Only organization owners and admins can perform this action."
+
+    def has_permission(self, request, view):
+        if not super().has_permission(request, view):
+            return False
+        return request.membership.role in ("owner", "admin")
